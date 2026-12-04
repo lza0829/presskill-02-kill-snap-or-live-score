@@ -3,6 +3,7 @@ import { NavLink, Route, Routes } from "react-router-dom";
 import Pressure from "./pages/Pressure";
 import Candidates from "./pages/Candidates";
 import Kill from "./pages/Kill";
+import Evidence from "./pages/Evidence";
 import Throttle from "./pages/Throttle";
 import Protect from "./pages/Protect";
 import Groups from "./pages/Groups";
@@ -17,6 +18,7 @@ const links = [
   ["/", "压感"],
   ["/candidates", "候选"],
   ["/kill", "处决"],
+  ["/evidence", "笔证"],
   ["/throttle", "限流"],
   ["/protect", "护名"],
   ["/groups", "群组"],
@@ -46,6 +48,7 @@ export default function App() {
           <Route path="/" element={<Pressure />} />
           <Route path="/candidates" element={<Candidates />} />
           <Route path="/kill" element={<Kill />} />
+          <Route path="/evidence" element={<Evidence />} />
           <Route path="/throttle" element={<Throttle />} />
           <Route path="/protect" element={<Protect />} />
           <Route path="/groups" element={<Groups />} />

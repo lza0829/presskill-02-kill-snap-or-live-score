@@ -15,9 +15,104 @@ def get_pressure(conn: sqlite3.Connection, node_id: int) -> dict:
     return row_dict(row)
 
 
-def get_rules(conn: sqlite3.Connection) -> dict:
+def _legacy_rules(conn: sqlite3.Connection) -> dict:
     row = conn.execute("SELECT * FROM rules WHERE id=1").fetchone()
+    return row_dict(row) if row else {}
+
+
+def ensure_node_rules(conn: sqlite3.Connection) -> None:
+    """为每个节点补齐节点级压规。
+
+    旧库只有全局 rules(id=1)：主节点(通常 id=1)继承旧行（含可能已被中途改过的
+    触发分），其余节点按 85.0 的基线独立建档——备节点的触发分不被主路径带走。
+    """
+    legacy = _legacy_rules(conn)
+    nodes = conn.execute("SELECT id FROM nodes ORDER BY id").fetchall()
+    for n in nodes:
+        nid = int(n["id"])
+        exists = conn.execute("SELECT 1 FROM node_rules WHERE node_id=?", (nid,)).fetchone()
+        if exists:
+            continue
+        if nid == 1 and legacy:
+            conn.execute(
+                "INSERT INTO node_rules(node_id, trigger_score, sort_key, allow_kill, "
+                "throttle_only, frozen, listen_mode) VALUES (?,?,?,?,?,?, 'press')",
+                (
+                    nid,
+                    float(legacy.get("trigger_score") or 85.0),
+                    legacy.get("sort_key") or "oom_score",
+                    legacy.get("allow_kill") or "是",
+                    legacy.get("throttle_only") or "否",
+                    legacy.get("frozen") or "否",
+                ),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO node_rules(node_id, trigger_score, sort_key, allow_kill, "
+                "throttle_only, frozen, listen_mode) VALUES (?, 85.0, 'oom_score', '是', '否', '否', 'press')",
+                (nid,),
+            )
+
+
+def get_rules(conn: sqlite3.Connection, node_id: int | None = None) -> dict:
+    """取节点级压规；node_id 缺省时取活动节点。
+
+    返回行额外带 listen_mode（本节点默认听法）。旧全局 rules 仅作迁移来源与镜像。
+    """
+    if node_id is None:
+        node_id = active_node_id(conn)
+    ensure_node_rules(conn)
+    row = conn.execute("SELECT * FROM node_rules WHERE node_id=?", (node_id,)).fetchone()
+    if not row:  # 极端情况下节点刚建
+        ensure_node_rules(conn)
+        row = conn.execute("SELECT * FROM node_rules WHERE node_id=?", (node_id,)).fetchone()
     return row_dict(row)
+
+
+def mirror_legacy_rules(conn: sqlite3.Connection, node_id: int, rules: dict) -> None:
+    """主节点压规改动同步回旧全局 rules 表，保持老端点/老库可读。"""
+    if int(node_id) != 1:
+        return
+    conn.execute(
+        "UPDATE rules SET trigger_score=?, sort_key=?, allow_kill=?, throttle_only=?, frozen=? WHERE id=1",
+        (
+            rules.get("trigger_score"),
+            rules.get("sort_key"),
+            rules.get("allow_kill"),
+            rules.get("throttle_only"),
+            rules.get("frozen"),
+        ),
+    )
+
+
+def rule_side_read(conn: sqlite3.Connection) -> list[dict]:
+    """各节点触发分旁读：当前阈 + 累计改动差 + 改动次数。
+
+    备节点没有发生过本题改阈，累计差记 0（差记〇）。
+    """
+    ensure_node_rules(conn)
+    out = []
+    for n in conn.execute("SELECT id, name, active FROM nodes ORDER BY id").fetchall():
+        nid = int(n["id"])
+        r = get_rules(conn, nid)
+        agg = conn.execute(
+            "SELECT COALESCE(SUM(delta),0) AS net, COUNT(*) AS cnt, "
+            "COALESCE(MAX(new_trigger), NULL) AS last_new FROM rule_changes WHERE node_id=?",
+            (nid,),
+        ).fetchone()
+        out.append(
+            {
+                "node_id": nid,
+                "节点": n["name"],
+                "active": n["active"],
+                "trigger_score": r.get("trigger_score"),
+                "listen_mode": r.get("listen_mode"),
+                "累计改动差": round(float(agg["net"] or 0), 2),
+                "改阈次数": int(agg["cnt"] or 0),
+                "末次新阈": agg["last_new"],
+            }
+        )
+    return out
 
 
 def get_watermarks(conn: sqlite3.Connection, node_id: int) -> dict:
@@ -52,18 +147,26 @@ def protected_ids(conn: sqlite3.Connection, node_id: int) -> set[int]:
 
 
 def list_candidates(conn: sqlite3.Connection, node_id: int) -> list[dict]:
-    rules = get_rules(conn)
+    rules = get_rules(conn, node_id)
     sort_key = (rules or {}).get("sort_key") or "oom_score"
     rows = conn.execute(
         "SELECT * FROM procs WHERE node_id=? AND alive='是' ORDER BY id",
         (node_id,),
     ).fetchall()
     prot = protected_ids(conn, node_id)
+    p = get_pressure(conn, node_id)
+    score = float(p.get("score") or 0)
+    th = float(rules.get("trigger_score") or 0)
     items = []
     for r in rows:
         d = row_dict(r)
         d["受护"] = "是" if int(d["id"]) in prot else "否"
         d["可杀"] = "否" if d["受护"] == "是" else "是"
+        # 阈线旁证：按【当前最新触发分】相对当前现压标注，仅作候选页旁读，
+        # 不替代票证上按所听模式作出的重裁。
+        d["现压分"] = score
+        d["当前触发分"] = th
+        d["当前阈线"] = "过线" if round(score, 2) >= round(th, 2) else "线下"
         items.append(d)
     if sort_key == "rss_mb":
         items.sort(key=lambda x: (-int(x["rss_mb"]), int(x["id"])))
@@ -73,6 +176,13 @@ def list_candidates(conn: sqlite3.Connection, node_id: int) -> list[dict]:
         items.sort(key=lambda x: (-int(x["oom_score"]), -int(x["rss_mb"]), int(x["id"])))
     items.sort(key=lambda x: (0 if x["可杀"] == "是" else 1,))
     return items
+
+
+def first_killable(conn: sqlite3.Connection, node_id: int) -> dict | None:
+    for it in list_candidates(conn, node_id):
+        if it.get("可杀") == "是":
+            return it
+    return None
 
 
 def refresh_verify(conn: sqlite3.Connection, node_id: int) -> None:

@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 from app.db import db
 from app.services.common import now, row_dict
 from app.services import oom as om
+from app.services import settle
 
 router = APIRouter()
 
@@ -14,6 +15,25 @@ class PressureBumpIn(BaseModel):
 
 class KillIn(BaseModel):
     proc_id: int
+    listen: str | None = None
+    bag: str = "main"
+    evidence: str | None = None
+
+
+class KillPressIn(BaseModel):
+    proc_id: int
+    listen: str | None = None
+    bag: str = "main"
+    evidence: str | None = None
+
+
+class KillCloseIn(BaseModel):
+    order_id: int
+
+
+class FixtureControlIn(BaseModel):
+    proc_id: int | None = None
+    yi_payload_len: int | None = None
 
 
 class ThrottleIn(BaseModel):
@@ -49,6 +69,8 @@ class RulesIn(BaseModel):
     allow_kill: str | None = None
     throttle_only: str | None = None
     frozen: str | None = None
+    listen_mode: str | None = None
+    order_id: int | None = None
 
 
 class NodeIn(BaseModel):
@@ -85,7 +107,7 @@ def bump_up(body: PressureBumpIn):
         p = om.bump_pressure(conn, nid, abs(int(body.delta_mb)))
         om.add_event(conn, nid, "加压", f"+{body.delta_mb}")
         # open half-pressure if crossing trigger
-        rules = om.get_rules(conn)
+        rules = om.get_rules(conn, nid)
         if p.get("score", 0) >= float(rules.get("trigger_score", 85)):
             conn.execute(
                 "INSERT INTO inflight(node_id, kind, target, state, score_at_start, at) VALUES (?,?,?,?,?,?)",
@@ -110,7 +132,12 @@ def candidates():
     with db() as conn:
         nid = om.active_node_id(conn)
         items = om.list_candidates(conn, nid)
-        return {"节点": nid, "候选": items, "压规": om.get_rules(conn)}
+        return {
+            "节点": nid,
+            "候选": items,
+            "压规": om.get_rules(conn, nid),
+            "压感": om.get_pressure(conn, nid),
+        }
 
 
 @router.get("/处决")
@@ -125,50 +152,130 @@ def kill_list():
 
 @router.post("/处决")
 def do_kill(body: KillIn):
+    """单笔同步处决（兼容旧契约）：按下拓印与收口在同一事务内一次成型。
+
+    带中途改阈窗口的对拍请走 /处决/按下 -> /压规 -> /处决/收口。
+    """
     with db() as conn:
         nid = om.active_node_id(conn)
-        rules = om.get_rules(conn)
-        th = om.get_throttle(conn, nid)
-        p = om.get_pressure(conn, nid)
-        score = float(p.get("score") or 0)
-        proc = conn.execute(
-            "SELECT * FROM procs WHERE id=? AND node_id=?", (body.proc_id, nid)
-        ).fetchone()
-        if not proc:
-            raise HTTPException(404, "进程不存在")
-        name = proc["name"]
-        result = "成功"
-        if rules.get("frozen") == "是":
-            result = "失败:压规已冻结"
-        elif rules.get("allow_kill") != "是" or rules.get("throttle_only") == "是":
-            result = "失败:仅限流禁处决"
-        elif th.get("mode") == "开启" and rules.get("throttle_only") == "是":
-            result = "失败:限流档禁处决"
-        elif proc["alive"] != "是":
-            result = "失败:已死"
-        elif int(proc["id"]) in om.protected_ids(conn, nid):
-            result = "失败:受护"
-        else:
-            conn.execute(
-                "UPDATE procs SET alive='否' WHERE id=?", (body.proc_id,)
+        try:
+            order = settle.create_press(
+                conn,
+                node_id=nid,
+                proc_id=body.proc_id,
+                listen=body.listen,
+                bag=body.bag or "main",
+                evidence_str=body.evidence,
             )
-            # free some pressure
-            om.bump_pressure(conn, nid, -int(proc["rss_mb"]))
-            score = float(om.get_pressure(conn, nid).get("score") or 0)
-        conn.execute(
-            "INSERT INTO kill_log(node_id, proc_id, proc_name, result, score_seen, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.proc_id, name, result, score, now()),
-        )
-        om.add_event(conn, nid, "处决", f"{result}|{name}")
-        om.refresh_verify(conn, nid)
-        return {"结果": result, "进程": name, "压感分": score}
+            closed, _ = settle.close_order(conn, int(order["id"]))
+        except KeyError as e:
+            raise HTTPException(404, e.args[0])
+        score = closed["pressure_after"]
+        if score is None:
+            score = closed["pressure_close"]
+        return {
+            "结果": closed["receipt_result"],
+            "进程": closed["proc_name"],
+            "压感分": score,
+            "票号": closed["id"],
+            "听法": closed["listen"],
+            "笔": settle.five_cells(conn, closed),
+        }
+
+
+@router.post("/处决/按下")
+def kill_press(body: KillPressIn):
+    """第一拍：按下处决，抄旧触发分/现压/可杀首位，开出待回执票（不落杀）。"""
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        try:
+            order = settle.create_press(
+                conn,
+                node_id=nid,
+                proc_id=body.proc_id,
+                listen=body.listen,
+                bag=body.bag or "main",
+                evidence_str=body.evidence,
+            )
+        except KeyError as e:
+            raise HTTPException(404, e.args[0])
+        return {"结果": "已按下，待回执", "票号": order["id"], "票": settle.five_cells(conn, order)}
+
+
+@router.post("/处决/收口")
+def kill_close(body: KillCloseIn):
+    """末拍：按票上所听的那一种听法重裁并一次收口，回执与存活同事务落定。"""
+    with db() as conn:
+        try:
+            order, closed_now = settle.close_order(conn, body.order_id)
+        except KeyError as e:
+            raise HTTPException(404, e.args[0])
+        score = order["pressure_after"]
+        if score is None:
+            score = order["pressure_close"]
+        return {
+            "结果": order["receipt_result"],
+            "本次收口": closed_now,
+            "票号": order["id"],
+            "进程": order["proc_name"],
+            "压感分": score,
+            "票": settle.five_cells(conn, order),
+        }
+
+
+@router.get("/处决/拓印")
+def kill_orders(bag: str | None = None, node_id: int | None = None):
+    with db() as conn:
+        nid = node_id if node_id is not None else om.active_node_id(conn)
+        rows = settle.list_orders(conn, bag=bag, node_id=nid)
+        return {"节点": nid, "票证": [settle.five_cells(conn, r) for r in rows]}
+
+
+@router.get("/处决/五格")
+def kill_five(order_id: int | None = None):
+    with db() as conn:
+        if order_id is None:
+            rows = settle.list_orders(conn, limit=1)
+            if not rows:
+                raise HTTPException(404, "尚无处决票")
+            order = rows[0]
+        else:
+            try:
+                order = settle.get_order(conn, order_id)
+            except KeyError as e:
+                raise HTTPException(404, e.args[0])
+        return settle.five_cells(conn, order)
+
+
+@router.get("/处决/在途")
+def kill_pending():
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        rows = settle.pending_orders(conn, nid)
+        return {"节点": nid, "在途": [settle.five_cells(conn, r) for r in rows]}
+
+
+@router.post("/夹具/定阈2甲")
+def fixture_dingyu2jia(body: FixtureControlIn):
+    """对照夹具：定阈2甲——不改触发分、只处决编译器-甲，独立袋绳与旁证串。"""
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        try:
+            return settle.run_control_fixture(
+                conn,
+                node_id=nid,
+                proc_id=body.proc_id,
+                yi_payload_len=body.yi_payload_len,
+            )
+        except KeyError as e:
+            raise HTTPException(404, e.args[0])
 
 
 @router.get("/限流")
 def throttle_get():
     with db() as conn:
         nid = om.active_node_id(conn)
-        return {"节点": nid, "限流": om.get_throttle(conn, nid), "压规": om.get_rules(conn)}
+        return {"节点": nid, "限流": om.get_throttle(conn, nid), "压规": om.get_rules(conn, nid)}
 
 
 @router.post("/限流")
@@ -181,8 +288,10 @@ def throttle_set(body: ThrottleIn):
         )
         if body.mode == "开启":
             conn.execute(
-                "UPDATE rules SET throttle_only='是' WHERE id=1"
+                "UPDATE node_rules SET throttle_only='是' WHERE node_id=?",
+                (nid,),
             )
+            om.mirror_legacy_rules(conn, nid, om.get_rules(conn, nid))
         om.add_event(conn, nid, "限流", f"{body.mode}|{body.cap_mb}")
         om.refresh_verify(conn, nid)
         return {"节点": nid, "限流": om.get_throttle(conn, nid)}
@@ -300,26 +409,70 @@ def watermarks_set(body: WatermarkIn):
 @router.get("/压规")
 def rules_get():
     with db() as conn:
-        return {"压规": om.get_rules(conn)}
+        nid = om.active_node_id(conn)
+        return {"节点": nid, "压规": om.get_rules(conn, nid), "旁读": om.rule_side_read(conn)}
 
 
 @router.post("/压规")
 def rules_set(body: RulesIn):
     with db() as conn:
-        cur = om.get_rules(conn)
+        nid = om.active_node_id(conn)
+        cur = om.get_rules(conn, nid)
+        old_trigger = float(cur["trigger_score"])
+        listen_mode = body.listen_mode if body.listen_mode is not None else cur.get("listen_mode") or "press"
+        if listen_mode not in settle.LISTEN_MODES:
+            listen_mode = "press"
         fields = {
             "trigger_score": body.trigger_score if body.trigger_score is not None else cur["trigger_score"],
             "sort_key": body.sort_key if body.sort_key is not None else cur["sort_key"],
             "allow_kill": body.allow_kill if body.allow_kill is not None else cur["allow_kill"],
             "throttle_only": body.throttle_only if body.throttle_only is not None else cur["throttle_only"],
             "frozen": body.frozen if body.frozen is not None else cur["frozen"],
+            "listen_mode": listen_mode,
         }
         conn.execute(
-            "UPDATE rules SET trigger_score=?, sort_key=?, allow_kill=?, throttle_only=?, frozen=? WHERE id=1",
-            (fields["trigger_score"], fields["sort_key"], fields["allow_kill"], fields["throttle_only"], fields["frozen"]),
+            "UPDATE node_rules SET trigger_score=?, sort_key=?, allow_kill=?, throttle_only=?, "
+            "frozen=?, listen_mode=? WHERE node_id=?",
+            (
+                fields["trigger_score"], fields["sort_key"], fields["allow_kill"],
+                fields["throttle_only"], fields["frozen"], fields["listen_mode"], nid,
+            ),
         )
-        om.add_event(conn, om.active_node_id(conn), "改压规", str(fields))
-        return {"压规": om.get_rules(conn)}
+        new_rules = om.get_rules(conn, nid)
+        om.mirror_legacy_rules(conn, nid, new_rules)
+
+        change = None
+        trigger_changed = body.trigger_score is not None and round(
+            float(fields["trigger_score"]), 2
+        ) != round(old_trigger, 2)
+        if trigger_changed:
+            # 改阈留痕，并尝试挂到同一时间窗内的待回执处决票
+            change = settle.record_rule_change(
+                conn,
+                node_id=nid,
+                old_trigger=old_trigger,
+                new_trigger=float(fields["trigger_score"]),
+                order_id=body.order_id,
+            )
+        else:
+            om.add_event(conn, nid, "压规写入", str(fields))
+        return {"节点": nid, "压规": new_rules, "改阈": row_dict(change) if change else None}
+
+
+@router.get("/压规/拓印")
+def rules_changes(node_id: int | None = None):
+    with db() as conn:
+        nid = node_id if node_id is not None else om.active_node_id(conn)
+        rows = conn.execute(
+            "SELECT * FROM rule_changes WHERE node_id=? ORDER BY id DESC LIMIT 50", (nid,)
+        ).fetchall()
+        return {"节点": nid, "改阈拓印": [row_dict(r) for r in rows]}
+
+
+@router.get("/压规/旁读")
+def rules_side_read():
+    with db() as conn:
+        return {"旁读": om.rule_side_read(conn)}
 
 
 @router.get("/杀迹")
@@ -327,7 +480,7 @@ def events_list():
     with db() as conn:
         nid = om.active_node_id(conn)
         rows = conn.execute(
-            "SELECT * FROM events WHERE node_id=? ORDER BY id DESC LIMIT 50", (nid,)
+            "SELECT * FROM events WHERE node_id=? ORDER BY id DESC LIMIT 80", (nid,)
         ).fetchall()
         return {"节点": nid, "杀迹": [row_dict(r) for r in rows]}
 

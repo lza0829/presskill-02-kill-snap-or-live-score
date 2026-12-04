@@ -81,6 +81,64 @@ def init_schema(conn: sqlite3.Connection) -> None:
           throttle_only TEXT NOT NULL DEFAULT '否',
           frozen TEXT NOT NULL DEFAULT '否'
         );
+        CREATE TABLE IF NOT EXISTS node_rules (
+          node_id INTEGER PRIMARY KEY,
+          trigger_score REAL NOT NULL,
+          sort_key TEXT NOT NULL,
+          allow_kill TEXT NOT NULL DEFAULT '是',
+          throttle_only TEXT NOT NULL DEFAULT '否',
+          frozen TEXT NOT NULL DEFAULT '否',
+          listen_mode TEXT NOT NULL DEFAULT 'press'
+        );
+        CREATE TABLE IF NOT EXISTS rule_changes (
+          id INTEGER PRIMARY KEY,
+          node_id INTEGER NOT NULL,
+          old_trigger REAL NOT NULL,
+          new_trigger REAL NOT NULL,
+          delta REAL NOT NULL,
+          pressure_at_change REAL,
+          order_id INTEGER,
+          kind TEXT NOT NULL DEFAULT '改压规',
+          at TEXT NOT NULL,
+          at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS kill_orders (
+          id INTEGER PRIMARY KEY,
+          node_id INTEGER NOT NULL,
+          bag TEXT NOT NULL DEFAULT 'main',
+          fixture TEXT,
+          proc_id INTEGER NOT NULL,
+          proc_name TEXT NOT NULL,
+          listen TEXT NOT NULL DEFAULT 'press',
+          state TEXT NOT NULL DEFAULT '待回执',
+          trigger_old REAL,
+          pressure_press REAL,
+          first_cand_id INTEGER,
+          first_cand_name TEXT,
+          first_cand_flag TEXT,
+          payload TEXT,
+          payload_len INTEGER,
+          pressed_at TEXT NOT NULL,
+          pressed_ms INTEGER NOT NULL,
+          rule_change_id INTEGER,
+          trigger_new REAL,
+          pressure_change REAL,
+          changed_at TEXT,
+          changed_ms INTEGER,
+          pressure_close REAL,
+          pressure_after REAL,
+          threshold_verdict TEXT,
+          threshold_basis TEXT,
+          receipt_result TEXT,
+          kill_log_id INTEGER,
+          alive_after TEXT,
+          closed_at TEXT,
+          closed_ms INTEGER,
+          window_in INTEGER,
+          evidence_str TEXT,
+          evidence_len INTEGER,
+          note TEXT NOT NULL DEFAULT ''
+        );
         CREATE TABLE IF NOT EXISTS throttle (
           node_id INTEGER PRIMARY KEY,
           mode TEXT NOT NULL,

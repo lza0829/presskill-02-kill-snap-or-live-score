@@ -31,6 +31,15 @@ def seed_if_empty() -> None:
             "INSERT INTO rules(id, trigger_score, sort_key, allow_kill, throttle_only, frozen) "
             "VALUES (1, 85.0, 'oom_score', '是', '否', '否')"
         )
+        # 节点级压规：主节点本题基线 旧触发分85 < 现压90.3；备节点独立建档、旁读差记〇。
+        conn.execute(
+            "INSERT INTO node_rules(node_id, trigger_score, sort_key, allow_kill, throttle_only, frozen, listen_mode) "
+            "VALUES (1, 85.0, 'oom_score', '是', '否', '否', 'press')"
+        )
+        conn.execute(
+            "INSERT INTO node_rules(node_id, trigger_score, sort_key, allow_kill, throttle_only, frozen, listen_mode) "
+            "VALUES (2, 85.0, 'oom_score', '是', '否', '否', 'press')"
+        )
         conn.execute(
             "INSERT INTO throttle(node_id, mode, cap_mb, at) VALUES (1, '关闭', 0, ?)",
             (ts,),
@@ -47,7 +56,7 @@ def seed_if_empty() -> None:
             (1, "缓存服务", 2200, 720, "是", 1, "否"),
             (1, "日志船", 900, 610, "是", 2, "否"),
             (1, "控制面", 400, 120, "是", 1, "是"),
-            (1, "批跑-乙", 1500, 780, "是", 2, "否"),
+            (1, "批跑-乙", 1500, 880, "是", 2, "否"),
             (2, "旁路缓存", 800, 400, "是", 3, "否"),
         ]
         for node_id, name, rss, score, alive, gid, prot in procs:
